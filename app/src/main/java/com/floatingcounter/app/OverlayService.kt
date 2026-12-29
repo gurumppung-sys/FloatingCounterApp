@@ -22,17 +22,15 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
-import android.view.animation.DecelerateInterpolator
-import android.view.animation.OvershootInterpolator
-import android.widget.ImageButton
 import android.widget.ImageView
-import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
- * 다른 앱 위에 캐릭터 이미지를 띄우고 드래그/터치 카운트/끄기 버튼을 처리하는 포그라운드 서비스입니다.
+ * 다른 앱 위에 순수 캐릭터 이미지만 띄우고
+ * 터치(눌림 애니메이션+카운트), 드래그(이동), 쓰다듬기(좌우 흔들림), 대기 점프를 처리하는 포그라운드 서비스입니다.
  */
 class OverlayService : Service() {
 
@@ -82,15 +80,20 @@ class OverlayService : Service() {
     private lateinit var notificationManager: NotificationManager
     private var overlayView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
-    private var countTextView: TextView? = null
     private var characterView: ImageView? = null
+    private var characterAnimator: CharacterAnimator? = null
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (CounterStorage.isCountKey(key)) {
-            val latest = CounterStorage.getCount(this)
-            countTextView?.post {
-                countTextView?.text = latest.toString()
-                updateNotification(latest)
+        when {
+            CounterStorage.isCountKey(key) -> {
+                val latest = CounterStorage.getCount(this)
+                characterView?.post { updateNotification(latest) }
+            }
+
+            CounterStorage.isImageKey(key) -> {
+                characterView?.post {
+                    characterView?.let { CharacterImageManager.applyTo(this, it) }
+                }
             }
         }
     }
@@ -127,9 +130,9 @@ class OverlayService : Service() {
         }
 
         if (overlayView == null) {
-            showOverlay(currentCount)
+            showOverlay()
         } else {
-            countTextView?.text = currentCount.toString()
+            characterView?.let { CharacterImageManager.applyTo(this, it) }
         }
 
         notifyStateChanged(true)
@@ -165,19 +168,19 @@ class OverlayService : Service() {
     }
 
     @SuppressLint("ClickableViewAccessibility", "InflateParams")
-    private fun showOverlay(initialCount: Int) {
+    private fun showOverlay() {
         val inflater = LayoutInflater.from(this)
         val view = inflater.inflate(R.layout.overlay_character, null)
-
-        val badge = view.findViewById<TextView>(R.id.overlayCountText)
         val character = view.findViewById<ImageView>(R.id.overlayCharacter)
-        val closeButton = view.findViewById<ImageButton>(R.id.overlayCloseButton)
 
-        badge.text = initialCount.toString()
+        CharacterImageManager.applyTo(this, character)
 
-        val savedPos = CounterStorage.getPosition(this)
+        val animator = CharacterAnimator(character)
+        characterAnimator = animator
+
         val density = resources.displayMetrics.density
-        val defaultX = (resources.displayMetrics.widthPixels - (124 * density).toInt()).coerceAtLeast(16)
+        val savedPos = CounterStorage.getPosition(this)
+        val defaultX = (resources.displayMetrics.widthPixels - (140 * density).toInt()).coerceAtLeast(0)
         val defaultY = (resources.displayMetrics.heightPixels * 0.35f).toInt()
 
         val params = WindowManager.LayoutParams(
@@ -193,14 +196,23 @@ class OverlayService : Service() {
         }
 
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        val minSwingPx = 9f * density
+        val maxPetRadiusPx = 115f * density
+        val reversalWindowMs = 600L
 
-        // 캐릭터 터치(카운트 + 애니메이션) 및 드래그(이동) 처리
+        // 터치(카운트), 드래그(이동), 좌우 문지르기(쓰다듬기 흔들림) 처리
         character.setOnTouchListener(object : View.OnTouchListener {
             private var startX = 0
             private var startY = 0
             private var touchStartX = 0f
             private var touchStartY = 0f
+            private var lastRawX = 0f
+            private var lastDirection = 0
+            private var strokeAccumX = 0f
+            private var reversalCount = 0
+            private var lastReversalTime = 0L
             private var isDragging = false
+            private var isPetting = false
 
             override fun onTouch(v: View, event: MotionEvent): Boolean {
                 when (event.actionMasked) {
@@ -209,31 +221,83 @@ class OverlayService : Service() {
                         startY = params.y
                         touchStartX = event.rawX
                         touchStartY = event.rawY
+                        lastRawX = event.rawX
+                        lastDirection = 0
+                        strokeAccumX = 0f
+                        reversalCount = 0
+                        lastReversalTime = event.eventTime
                         isDragging = false
+                        isPetting = false
 
-                        // 살짝 눌리는 애니메이션
-                        v.animate().cancel()
-                        v.animate()
-                            .scaleX(0.86f)
-                            .scaleY(0.86f)
-                            .setDuration(75L)
-                            .setInterpolator(DecelerateInterpolator())
-                            .start()
+                        animator.onInteractionStart()
+                        animator.animatePressDown()
                         return true
                     }
 
                     MotionEvent.ACTION_MOVE -> {
                         val dx = event.rawX - touchStartX
                         val dy = event.rawY - touchStartY
-                        if (!isDragging && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                        val stepX = event.rawX - lastRawX
+                        lastRawX = event.rawX
+                        val distFromStart = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+
+                        // 쓰다듬기(좌우 왕복 문지르기) 감지
+                        if (!isPetting && distFromStart <= maxPetRadiusPx) {
+                            if (abs(stepX) > 1.5f) {
+                                val currentDir = if (stepX > 0f) 1 else -1
+                                if (lastDirection == 0) {
+                                    lastDirection = currentDir
+                                    strokeAccumX = abs(stepX)
+                                } else if (currentDir == lastDirection) {
+                                    strokeAccumX += abs(stepX)
+                                } else if (strokeAccumX >= minSwingPx) {
+                                    val elapsed = event.eventTime - lastReversalTime
+                                    if (elapsed <= reversalWindowMs || reversalCount == 0) {
+                                        reversalCount++
+                                    } else {
+                                        reversalCount = 1
+                                    }
+                                    lastReversalTime = event.eventTime
+                                    lastDirection = currentDir
+                                    strokeAccumX = abs(stepX)
+
+                                    if (reversalCount >= 2) {
+                                        isPetting = true
+                                        isDragging = false
+                                        // 제자리에 부드럽게 고정하고 쓰다듬기 모드로 전환
+                                        params.x = startX
+                                        params.y = startY
+                                        clampToScreen(params, view)
+                                        try {
+                                            windowManager.updateViewLayout(view, params)
+                                        } catch (_: IllegalArgumentException) {
+                                            return false
+                                        }
+                                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    }
+                                }
+                            }
+                        }
+
+                        if (isPetting) {
+                            // 방향이 바뀔 때마다 가벼운 촉각 피드백
+                            if (abs(stepX) > 1.5f) {
+                                val currentDir = if (stepX > 0f) 1 else -1
+                                if (currentDir != lastDirection && strokeAccumX >= minSwingPx) {
+                                    lastDirection = currentDir
+                                    strokeAccumX = 0f
+                                    v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                } else {
+                                    strokeAccumX += abs(stepX)
+                                }
+                            }
+                            animator.applyPetTilt(dx)
+                            return true
+                        }
+
+                        if (!isDragging && distFromStart > touchSlop) {
                             isDragging = true
-                            // 드래그 시작 시 살짝 떠오르는 느낌
-                            v.animate().cancel()
-                            v.animate()
-                                .scaleX(1.04f)
-                                .scaleY(1.04f)
-                                .setDuration(90L)
-                                .start()
+                            animator.animateDragLift()
                         }
 
                         if (isDragging) {
@@ -250,36 +314,39 @@ class OverlayService : Service() {
                     }
 
                     MotionEvent.ACTION_UP -> {
-                        // 탄력 있게 원래 크기로 복귀
-                        v.animate().cancel()
-                        v.animate()
-                            .scaleX(1.0f)
-                            .scaleY(1.0f)
-                            .setDuration(220L)
-                            .setInterpolator(OvershootInterpolator(3.0f))
-                            .start()
+                        when {
+                            isPetting -> {
+                                animator.animatePetFinishWiggle()
+                            }
 
-                        if (isDragging) {
-                            CounterStorage.savePosition(this@OverlayService, params.x, params.y)
-                        } else {
-                            val newCount = CounterStorage.increment(this@OverlayService)
-                            badge.text = newCount.toString()
-                            animateBadgePop(badge)
-                            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                            updateNotification(newCount)
+                            isDragging -> {
+                                animator.animateTapRelease()
+                                CounterStorage.savePosition(this@OverlayService, params.x, params.y)
+                            }
+
+                            else -> {
+                                animator.animateTapRelease()
+                                val newCount = CounterStorage.increment(this@OverlayService)
+                                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                updateNotification(newCount)
+                            }
                         }
+
                         isDragging = false
+                        isPetting = false
+                        animator.onInteractionEnd()
                         return true
                     }
 
                     MotionEvent.ACTION_CANCEL -> {
-                        v.animate().cancel()
-                        v.animate()
-                            .scaleX(1.0f)
-                            .scaleY(1.0f)
-                            .setDuration(150L)
-                            .start()
+                        if (isPetting) {
+                            animator.animatePetFinishWiggle()
+                        } else {
+                            animator.animateTapRelease()
+                        }
                         isDragging = false
+                        isPetting = false
+                        animator.onInteractionEnd()
                         return true
                     }
                 }
@@ -287,20 +354,12 @@ class OverlayService : Service() {
             }
         })
 
-        // 우측 상단 끄기(X) 버튼
-        closeButton.setOnClickListener {
-            it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            stopSelfCleanly()
-        }
-
         overlayView = view
         layoutParams = params
-        countTextView = badge
         characterView = character
 
         try {
             windowManager.addView(view, params)
-            // 뷰가 처음 그려진 뒤 화면 밖으로 벗어나지 않도록 위치 보정
             view.post {
                 if (overlayView === view && layoutParams === params) {
                     clampToScreen(params, view)
@@ -309,37 +368,21 @@ class OverlayService : Service() {
                     } catch (_: IllegalArgumentException) {
                         // 무시
                     }
+                    animator.startIdleJumpLoop(initialDelayMs = 2000L)
                 }
             }
         } catch (_: Exception) {
+            animator.stopAll()
+            characterAnimator = null
             overlayView = null
             stopSelfCleanly()
         }
     }
 
-    private fun animateBadgePop(badge: View) {
-        badge.animate().cancel()
-        badge.scaleX = 1.0f
-        badge.scaleY = 1.0f
-        badge.animate()
-            .scaleX(1.28f)
-            .scaleY(1.28f)
-            .setDuration(90L)
-            .withEndAction {
-                badge.animate()
-                    .scaleX(1.0f)
-                    .scaleY(1.0f)
-                    .setDuration(180L)
-                    .setInterpolator(OvershootInterpolator(2.2f))
-                    .start()
-            }
-            .start()
-    }
-
     private fun clampToScreen(params: WindowManager.LayoutParams, view: View) {
         val metrics = resources.displayMetrics
-        val viewW = if (view.width > 0) view.width else (124 * metrics.density).toInt()
-        val viewH = if (view.height > 0) view.height else (150 * metrics.density).toInt()
+        val viewW = if (view.width > 0) view.width else (136 * metrics.density).toInt()
+        val viewH = if (view.height > 0) view.height else (140 * metrics.density).toInt()
         val maxX = (metrics.widthPixels - viewW).coerceAtLeast(0)
         val maxY = (metrics.heightPixels - viewH).coerceAtLeast(0)
         params.x = params.x.coerceIn(0, maxX)
@@ -347,6 +390,8 @@ class OverlayService : Service() {
     }
 
     private fun removeOverlayView() {
+        characterAnimator?.stopAll()
+        characterAnimator = null
         val view = overlayView ?: return
         try {
             windowManager.removeView(view)
@@ -355,7 +400,6 @@ class OverlayService : Service() {
         }
         overlayView = null
         layoutParams = null
-        countTextView = null
         characterView = null
     }
 

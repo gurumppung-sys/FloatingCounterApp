@@ -1,58 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/overlayRoot"
     android:layout_width="wrap_content"
     android:layout_height="wrap_content"
     android:clipChildren="false"
     android:clipToPadding="false"
-    android:gravity="center_horizontal"
-    android:orientation="vertical"
-    android:padding="6dp">
+    android:paddingStart="20dp"
+    android:paddingTop="32dp"
+    android:paddingEnd="20dp"
+    android:paddingBottom="12dp">
 
-    <!-- 현재 숫자 말풍선 배지 -->
-    <TextView
-        android:id="@+id/overlayCountText"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:background="@drawable/bg_count_badge"
-        android:elevation="4dp"
-        android:minWidth="46dp"
-        android:gravity="center"
-        android:text="0"
-        android:textColor="@color/text_primary"
-        android:textSize="15sp"
-        android:textStyle="bold" />
+    <!-- X 버튼과 숫자 없이 순수 캐릭터만 깔끔하게 띄웁니다. 상단·좌우 여백은 점프와 흔들림이 잘리지 않도록 확보합니다. -->
+    <ImageView
+        android:id="@+id/overlayCharacter"
+        android:layout_width="96dp"
+        android:layout_height="96dp"
+        android:contentDescription="@string/cd_character"
+        android:scaleType="fitCenter"
+        android:src="@drawable/character_image" />
 
-    <!-- 캐릭터 + 우측 상단 끄기(X) 버튼 영역 -->
-    <FrameLayout
-        android:layout_width="112dp"
-        android:layout_height="104dp"
-        android:layout_marginTop="-2dp"
-        android:clipChildren="false"
-        android:clipToPadding="false">
-
-        <ImageView
-            android:id="@+id/overlayCharacter"
-            android:layout_width="96dp"
-            android:layout_height="96dp"
-            android:layout_gravity="bottom|center_horizontal"
-            android:contentDescription="@string/cd_character"
-            android:scaleType="fitCenter"
-            android:src="@drawable/character_image" />
-
-        <ImageButton
-            android:id="@+id/overlayCloseButton"
-            android:layout_width="28dp"
-            android:layout_height="28dp"
-            android:layout_gravity="top|end"
-            android:layout_marginTop="2dp"
-            android:layout_marginEnd="2dp"
-            android:background="@drawable/bg_close_button"
-            android:contentDescription="@string/cd_close_button"
-            android:elevation="6dp"
-            android:padding="6dp"
-            android:scaleType="fitCenter"
-            android:src="@drawable/ic_close" />
-    </FrameLayout>
-
-</LinearLayout>
+</FrameLayout>

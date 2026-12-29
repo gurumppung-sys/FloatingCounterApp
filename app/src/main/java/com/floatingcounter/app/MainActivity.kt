@@ -11,9 +11,10 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
-import android.view.animation.DecelerateInterpolator
+import android.view.View
 import android.view.animation.OvershootInterpolator
 import android.widget.Toast
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -21,13 +22,33 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.floatingcounter.app.databinding.ActivityMainBinding
+import kotlin.math.abs
 
 /**
- * 권한 안내, 캐릭터 켜기/끄기, 저장된 숫자 확인 및 초기화를 제공하는 메인 화면입니다.
+ * 권한 안내, 캐릭터 이미지 변경, 캐릭터 켜기/끄기, 저장된 숫자 확인 및 초기화를 제공하는 메인 화면입니다.
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
+    private lateinit var previewAnimator: CharacterAnimator
+
+    private val pickImageLauncher =
+        registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+            if (uri == null) return@registerForActivityResult
+            binding.changeImageButton.isEnabled = false
+            Thread {
+                val saved = CharacterImageManager.saveFromUri(applicationContext, uri)
+                runOnUiThread {
+                    binding.changeImageButton.isEnabled = true
+                    if (saved) {
+                        applyCharacterPreview()
+                        Toast.makeText(this, R.string.image_changed_toast, Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this, R.string.image_change_failed_toast, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.start()
+        }
 
     private val overlayPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -47,9 +68,15 @@ class MainActivity : AppCompatActivity() {
         }
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (CounterStorage.isCountKey(key)) {
-            runOnUiThread {
-                binding.countText.text = CounterStorage.getCount(this).toString()
+        when {
+            CounterStorage.isCountKey(key) -> {
+                runOnUiThread {
+                    binding.countText.text = CounterStorage.getCount(this).toString()
+                }
+            }
+
+            CounterStorage.isImageKey(key) -> {
+                runOnUiThread { applyCharacterPreview() }
             }
         }
     }
@@ -63,6 +90,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        previewAnimator = CharacterAnimator(binding.previewCharacter)
 
         // 상태바 및 하단 내비게이션바 영역 안전 패딩 적용
         val basePaddingTop = binding.rootScroll.paddingTop
@@ -78,48 +107,89 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
-        // 메인 화면의 캐릭터 미리보기를 눌러도 눌림 애니메이션과 함께 숫자가 올라갑니다.
-        binding.previewCharacter.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    v.animate().cancel()
-                    v.animate()
-                        .scaleX(0.88f)
-                        .scaleY(0.88f)
-                        .setDuration(75L)
-                        .setInterpolator(DecelerateInterpolator())
-                        .start()
-                    true
+        // 미리보기 캐릭터: 톡 터치하면 카운트 +1, 좌우로 쓰다듬으면 흔들림!
+        val petThresholdPx = 12f * resources.displayMetrics.density
+        binding.previewCharacter.setOnTouchListener(object : View.OnTouchListener {
+            private var startRawX = 0f
+            private var lastRawX = 0f
+            private var lastDir = 0
+            private var isPetting = false
+
+            override fun onTouch(v: View, event: MotionEvent): Boolean {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        startRawX = event.rawX
+                        lastRawX = event.rawX
+                        lastDir = 0
+                        isPetting = false
+                        previewAnimator.onInteractionStart()
+                        previewAnimator.animatePressDown()
+                        return true
+                    }
+
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = event.rawX - startRawX
+                        val stepX = event.rawX - lastRawX
+                        lastRawX = event.rawX
+
+                        if (!isPetting && abs(dx) >= petThresholdPx) {
+                            isPetting = true
+                            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        }
+
+                        if (isPetting) {
+                            if (abs(stepX) > 2f) {
+                                val dir = if (stepX > 0f) 1 else -1
+                                if (lastDir != 0 && dir != lastDir) {
+                                    v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                }
+                                lastDir = dir
+                            }
+                            previewAnimator.applyPetTilt(dx)
+                        }
+                        return true
+                    }
+
+                    MotionEvent.ACTION_UP -> {
+                        if (isPetting) {
+                            previewAnimator.animatePetFinishWiggle()
+                        } else {
+                            previewAnimator.animateTapRelease()
+                            val next = CounterStorage.increment(this@MainActivity)
+                            binding.countText.text = next.toString()
+                            animateCountPop()
+                            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        }
+                        isPetting = false
+                        previewAnimator.onInteractionEnd()
+                        return true
+                    }
+
+                    MotionEvent.ACTION_CANCEL -> {
+                        if (isPetting) {
+                            previewAnimator.animatePetFinishWiggle()
+                        } else {
+                            previewAnimator.animateTapRelease()
+                        }
+                        isPetting = false
+                        previewAnimator.onInteractionEnd()
+                        return true
+                    }
                 }
-
-                MotionEvent.ACTION_UP -> {
-                    v.animate().cancel()
-                    v.animate()
-                        .scaleX(1.0f)
-                        .scaleY(1.0f)
-                        .setDuration(220L)
-                        .setInterpolator(OvershootInterpolator(3.0f))
-                        .start()
-
-                    val next = CounterStorage.increment(this)
-                    binding.countText.text = next.toString()
-                    animateCountPop()
-                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                    true
-                }
-
-                MotionEvent.ACTION_CANCEL -> {
-                    v.animate().cancel()
-                    v.animate()
-                        .scaleX(1.0f)
-                        .scaleY(1.0f)
-                        .setDuration(150L)
-                        .start()
-                    true
-                }
-
-                else -> false
+                return false
             }
+        })
+
+        binding.changeImageButton.setOnClickListener {
+            pickImageLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        }
+
+        binding.resetImageButton.setOnClickListener {
+            CharacterImageManager.clearCustomImage(this)
+            applyCharacterPreview()
+            Toast.makeText(this, R.string.image_reset_toast, Toast.LENGTH_SHORT).show()
         }
 
         binding.primaryButton.setOnClickListener {
@@ -137,6 +207,7 @@ class MainActivity : AppCompatActivity() {
             showResetConfirmDialog()
         }
 
+        applyCharacterPreview()
         refreshUi()
     }
 
@@ -144,13 +215,22 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         CounterStorage.registerListener(this, prefsListener)
         OverlayService.addStateListener(serviceStateListener)
+        applyCharacterPreview()
         refreshUi()
+        previewAnimator.startIdleJumpLoop(initialDelayMs = 1800L)
     }
 
     override fun onPause() {
+        previewAnimator.stopAll()
         CounterStorage.unregisterListener(this, prefsListener)
         OverlayService.removeStateListener(serviceStateListener)
         super.onPause()
+    }
+
+    private fun applyCharacterPreview() {
+        CharacterImageManager.applyTo(this, binding.previewCharacter)
+        binding.resetImageButton.visibility =
+            if (CharacterImageManager.hasCustomImage(this)) View.VISIBLE else View.GONE
     }
 
     private fun refreshUi() {
