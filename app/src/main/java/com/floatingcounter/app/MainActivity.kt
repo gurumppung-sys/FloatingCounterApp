@@ -8,10 +8,13 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.Toast
 import androidx.activity.result.PickVisualMediaRequest
@@ -22,15 +25,18 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.floatingcounter.app.databinding.ActivityMainBinding
+import com.google.android.material.slider.Slider
 import kotlin.math.abs
 
 /**
- * 권한 안내, 캐릭터 이미지 변경, 캐릭터 켜기/끄기, 저장된 숫자 확인 및 초기화를 제공하는 메인 화면입니다.
+ * 권한 안내, 캐릭터 이미지 변경, 크기·점프·흔들림 슬라이더, 랜덤 말풍선 대사 입력을 제공하는 메인 화면입니다.
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var previewAnimator: CharacterAnimator
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val hidePreviewBubbleRunnable = Runnable { hidePreviewBubble() }
 
     private val pickImageLauncher =
         registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -62,7 +68,6 @@ class MainActivity : AppCompatActivity() {
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-            // 알림 권한을 거부해도 캐릭터 오버레이는 정상 동작합니다.
             OverlayService.start(this)
             refreshUi()
         }
@@ -192,6 +197,9 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.image_reset_toast, Toast.LENGTH_SHORT).show()
         }
 
+        setupSliders()
+        setupSpeechSection()
+
         binding.primaryButton.setOnClickListener {
             when {
                 !Settings.canDrawOverlays(this) -> openOverlayPermissionSettings()
@@ -208,6 +216,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         applyCharacterPreview()
+        applyPreviewSettings()
         refreshUi()
     }
 
@@ -216,15 +225,187 @@ class MainActivity : AppCompatActivity() {
         CounterStorage.registerListener(this, prefsListener)
         OverlayService.addStateListener(serviceStateListener)
         applyCharacterPreview()
+        applyPreviewSettings()
         refreshUi()
         previewAnimator.startIdleJumpLoop(initialDelayMs = 1800L)
     }
 
     override fun onPause() {
+        mainHandler.removeCallbacks(hidePreviewBubbleRunnable)
         previewAnimator.stopAll()
         CounterStorage.unregisterListener(this, prefsListener)
         OverlayService.removeStateListener(serviceStateListener)
         super.onPause()
+    }
+
+    private fun setupSliders() {
+        val sizeDp = CounterStorage.getCharacterSizeDp(this)
+        val jumpInterval = CounterStorage.getJumpIntervalSec(this)
+        val jumpHeight = CounterStorage.getJumpHeightDp(this)
+        val petStrength = CounterStorage.getPetStrengthPct(this)
+
+        binding.sizeSlider.value = sizeDp.toFloat()
+        binding.jumpIntervalSlider.value = jumpInterval.toFloat()
+        binding.jumpHeightSlider.value = jumpHeight.toFloat()
+        binding.petStrengthSlider.value = petStrength.toFloat()
+
+        updateSliderLabels(sizeDp, jumpInterval, jumpHeight, petStrength)
+
+        binding.sizeSlider.addOnChangeListener { _, value, fromUser ->
+            val v = value.toInt()
+            binding.sizeValueText.text = getString(R.string.value_dp, v)
+            if (fromUser) {
+                CounterStorage.setCharacterSizeDp(this, v)
+                applyPreviewCharacterSize(v)
+            }
+        }
+
+        binding.jumpIntervalSlider.addOnChangeListener { _, value, fromUser ->
+            val v = value.toInt()
+            binding.jumpIntervalValueText.text = getString(R.string.value_seconds, v)
+            if (fromUser) {
+                CounterStorage.setJumpIntervalSec(this, v)
+                applyPreviewAnimatorConfig(rescheduleNow = true)
+            }
+        }
+
+        binding.jumpHeightSlider.addOnChangeListener { _, value, fromUser ->
+            val v = value.toInt()
+            binding.jumpHeightValueText.text =
+                if (v == 0) getString(R.string.value_off) else getString(R.string.value_dp, v)
+            if (fromUser) {
+                CounterStorage.setJumpHeightDp(this, v)
+                applyPreviewAnimatorConfig(rescheduleNow = false)
+            }
+        }
+        binding.jumpHeightSlider.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
+            override fun onStartTrackingTouch(slider: Slider) {}
+            override fun onStopTrackingTouch(slider: Slider) {
+                applyPreviewAnimatorConfig(rescheduleNow = false)
+                previewAnimator.previewJumpOnce()
+            }
+        })
+
+        binding.petStrengthSlider.addOnChangeListener { _, value, fromUser ->
+            val v = value.toInt()
+            binding.petStrengthValueText.text = getString(R.string.value_percent, v)
+            if (fromUser) {
+                CounterStorage.setPetStrengthPct(this, v)
+                applyPreviewAnimatorConfig(rescheduleNow = false)
+            }
+        }
+    }
+
+    private fun setupSpeechSection() {
+        binding.speechSwitch.isChecked = CounterStorage.isSpeechEnabled(this)
+        binding.speechLinesInput.setText(CounterStorage.getSpeechLinesRaw(this))
+        updateSpeechCountLabel()
+
+        binding.speechSwitch.setOnCheckedChangeListener { _, isChecked ->
+            CounterStorage.setSpeechEnabled(this, isChecked)
+        }
+
+        binding.saveSpeechButton.setOnClickListener {
+            val raw = binding.speechLinesInput.text?.toString() ?: ""
+            CounterStorage.setSpeechLinesRaw(this, raw)
+            binding.speechLinesInput.setText(CounterStorage.getSpeechLinesRaw(this))
+            updateSpeechCountLabel()
+
+            val count = CounterStorage.getSpeechLines(this).size
+            if (count > 0) {
+                Toast.makeText(this, getString(R.string.speech_saved_toast, count), Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, R.string.speech_cleared_toast, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        binding.previewSpeechButton.setOnClickListener {
+            val inputLines = (binding.speechLinesInput.text?.toString() ?: "")
+                .lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            if (inputLines.isEmpty()) {
+                Toast.makeText(this, R.string.speech_empty_preview_toast, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            showPreviewBubble(inputLines.random())
+            binding.rootScroll.smoothScrollTo(0, 0)
+        }
+    }
+
+    private fun updateSpeechCountLabel() {
+        val count = CounterStorage.getSpeechLines(this).size
+        binding.speechCountText.text = getString(R.string.speech_count_label, count)
+    }
+
+    private fun showPreviewBubble(text: String) {
+        val bubble = binding.previewSpeechBubble
+        mainHandler.removeCallbacks(hidePreviewBubbleRunnable)
+        bubble.text = text
+        bubble.visibility = View.VISIBLE
+        bubble.animate().cancel()
+        bubble.alpha = 0f
+        bubble.scaleX = 0.72f
+        bubble.scaleY = 0.72f
+        bubble.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(240L)
+            .setInterpolator(OvershootInterpolator(2.0f))
+            .start()
+        mainHandler.postDelayed(hidePreviewBubbleRunnable, 3500L)
+    }
+
+    private fun hidePreviewBubble() {
+        val bubble = binding.previewSpeechBubble
+        bubble.animate().cancel()
+        bubble.animate()
+            .alpha(0f)
+            .scaleX(0.85f)
+            .scaleY(0.85f)
+            .setDuration(200L)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction { bubble.visibility = View.GONE }
+            .start()
+    }
+
+    private fun updateSliderLabels(
+        sizeDp: Int,
+        jumpInterval: Int,
+        jumpHeight: Int,
+        petStrength: Int
+    ) {
+        binding.sizeValueText.text = getString(R.string.value_dp, sizeDp)
+        binding.jumpIntervalValueText.text = getString(R.string.value_seconds, jumpInterval)
+        binding.jumpHeightValueText.text =
+            if (jumpHeight == 0) getString(R.string.value_off) else getString(R.string.value_dp, jumpHeight)
+        binding.petStrengthValueText.text = getString(R.string.value_percent, petStrength)
+    }
+
+    private fun applyPreviewSettings() {
+        applyPreviewCharacterSize(CounterStorage.getCharacterSizeDp(this))
+        applyPreviewAnimatorConfig(rescheduleNow = false)
+    }
+
+    private fun applyPreviewCharacterSize(sizeDp: Int) {
+        val density = resources.displayMetrics.density
+        // 메인 화면 카드 안에서 깔끔하게 보이도록 미리보기 크기를 48~220dp로 반영
+        val previewDp = sizeDp.coerceIn(48, 220)
+        val sizePx = (previewDp * density).toInt()
+        val lp = binding.previewCharacter.layoutParams
+        lp.width = sizePx
+        lp.height = sizePx
+        binding.previewCharacter.layoutParams = lp
+    }
+
+    private fun applyPreviewAnimatorConfig(rescheduleNow: Boolean) {
+        previewAnimator.updateConfig(
+            jumpIntervalSec = CounterStorage.getJumpIntervalSec(this),
+            jumpHeightDp = CounterStorage.getJumpHeightDp(this),
+            petStrengthPct = CounterStorage.getPetStrengthPct(this),
+            rescheduleNow = rescheduleNow
+        )
     }
 
     private fun applyCharacterPreview() {

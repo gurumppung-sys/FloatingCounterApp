@@ -13,7 +13,9 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -22,15 +24,21 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.ImageView
+import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.sin
+import kotlin.random.Random
 
 /**
  * 다른 앱 위에 순수 캐릭터 이미지만 띄우고
- * 터치(눌림 애니메이션+카운트), 드래그(이동), 쓰다듬기(좌우 흔들림), 대기 점프를 처리하는 포그라운드 서비스입니다.
+ * 터치(눌림 애니메이션+카운트), 드래그(이동), 쓰다듬기(강도 조절 좌우 흔들림),
+ * 대기 점프(주기·높이 조절), 크기 조절, 1분에 2회 랜덤 말풍선을 처리하는 포그라운드 서비스입니다.
  */
 class OverlayService : Service() {
 
@@ -40,6 +48,10 @@ class OverlayService : Service() {
 
         private const val CHANNEL_ID = "floating_counter_channel"
         private const val NOTIFICATION_ID = 1001
+
+        // 1분에 2번 랜덤 표시: 30초 슬롯마다 랜덤한 시점에 1회씩 표시
+        private const val SPEECH_SLOT_MS = 30_000L
+        private const val SPEECH_DISPLAY_MS = 3_800L
 
         @Volatile
         var isRunning: Boolean = false
@@ -78,10 +90,22 @@ class OverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var notificationManager: NotificationManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     private var overlayView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var characterView: ImageView? = null
     private var characterAnimator: CharacterAnimator? = null
+
+    private var bubbleView: View? = null
+    private var bubbleParams: WindowManager.LayoutParams? = null
+    private var bubbleTextView: TextView? = null
+    private var isBubbleShowing = false
+    private var lastSpeechLine: String? = null
+    private var currentSlotOffsetMs: Long = 0L
+
+    private val showSpeechRunnable = Runnable { showRandomSpeechBubble() }
+    private val hideSpeechRunnable = Runnable { hideSpeechBubble(scheduleNext = true) }
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when {
@@ -94,6 +118,14 @@ class OverlayService : Service() {
                 characterView?.post {
                     characterView?.let { CharacterImageManager.applyTo(this, it) }
                 }
+            }
+
+            CounterStorage.isSettingsKey(key) -> {
+                characterView?.post { applyLiveSettings() }
+            }
+
+            CounterStorage.isSpeechKey(key) -> {
+                characterView?.post { restartSpeechScheduler(quickFirst = true) }
             }
         }
     }
@@ -133,6 +165,8 @@ class OverlayService : Service() {
             showOverlay()
         } else {
             characterView?.let { CharacterImageManager.applyTo(this, it) }
+            applyLiveSettings()
+            restartSpeechScheduler(quickFirst = false)
         }
 
         notifyStateChanged(true)
@@ -149,7 +183,10 @@ class OverlayService : Service() {
         try {
             windowManager.updateViewLayout(view, params)
         } catch (_: IllegalArgumentException) {
-            // 뷰가 이미 제거된 경우 무시
+            // 무시
+        }
+        if (isBubbleShowing) {
+            positionBubbleRelativeToCharacter()
         }
     }
 
@@ -178,10 +215,8 @@ class OverlayService : Service() {
         val animator = CharacterAnimator(character)
         characterAnimator = animator
 
-        val density = resources.displayMetrics.density
-        val savedPos = CounterStorage.getPosition(this)
-        val defaultX = (resources.displayMetrics.widthPixels - (140 * density).toInt()).coerceAtLeast(0)
-        val defaultY = (resources.displayMetrics.heightPixels * 0.35f).toInt()
+        overlayView = view
+        characterView = character
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -191,16 +226,24 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = savedPos?.first ?: defaultX
-            y = savedPos?.second ?: defaultY
         }
+        layoutParams = params
+
+        applySizingAndPadding(view, character, animator, rescheduleJump = false)
+
+        val density = resources.displayMetrics.density
+        val savedPos = CounterStorage.getPosition(this)
+        val estimatedW = expectedOverlayWidthPx()
+        val defaultX = (resources.displayMetrics.widthPixels - estimatedW - (8 * density).toInt()).coerceAtLeast(0)
+        val defaultY = (resources.displayMetrics.heightPixels * 0.35f).toInt()
+        params.x = savedPos?.first ?: defaultX
+        params.y = savedPos?.second ?: defaultY
 
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         val minSwingPx = 9f * density
-        val maxPetRadiusPx = 115f * density
+        val maxPetRadiusPx = 120f * density
         val reversalWindowMs = 600L
 
-        // 터치(카운트), 드래그(이동), 좌우 문지르기(쓰다듬기 흔들림) 처리
         character.setOnTouchListener(object : View.OnTouchListener {
             private var startX = 0
             private var startY = 0
@@ -264,7 +307,6 @@ class OverlayService : Service() {
                                     if (reversalCount >= 2) {
                                         isPetting = true
                                         isDragging = false
-                                        // 제자리에 부드럽게 고정하고 쓰다듬기 모드로 전환
                                         params.x = startX
                                         params.y = startY
                                         clampToScreen(params, view)
@@ -273,6 +315,9 @@ class OverlayService : Service() {
                                         } catch (_: IllegalArgumentException) {
                                             return false
                                         }
+                                        if (isBubbleShowing) {
+                                            positionBubbleRelativeToCharacter()
+                                        }
                                         v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                     }
                                 }
@@ -280,7 +325,6 @@ class OverlayService : Service() {
                         }
 
                         if (isPetting) {
-                            // 방향이 바뀔 때마다 가벼운 촉각 피드백
                             if (abs(stepX) > 1.5f) {
                                 val currentDir = if (stepX > 0f) 1 else -1
                                 if (currentDir != lastDirection && strokeAccumX >= minSwingPx) {
@@ -308,6 +352,9 @@ class OverlayService : Service() {
                                 windowManager.updateViewLayout(view, params)
                             } catch (_: IllegalArgumentException) {
                                 return false
+                            }
+                            if (isBubbleShowing) {
+                                positionBubbleRelativeToCharacter()
                             }
                         }
                         return true
@@ -354,10 +401,6 @@ class OverlayService : Service() {
             }
         })
 
-        overlayView = view
-        layoutParams = params
-        characterView = character
-
         try {
             windowManager.addView(view, params)
             view.post {
@@ -368,7 +411,8 @@ class OverlayService : Service() {
                     } catch (_: IllegalArgumentException) {
                         // 무시
                     }
-                    animator.startIdleJumpLoop(initialDelayMs = 2000L)
+                    animator.startIdleJumpLoop()
+                    restartSpeechScheduler(quickFirst = true)
                 }
             }
         } catch (_: Exception) {
@@ -379,24 +423,271 @@ class OverlayService : Service() {
         }
     }
 
+    private fun applyLiveSettings() {
+        val view = overlayView ?: return
+        val character = characterView ?: return
+        val animator = characterAnimator ?: return
+        val params = layoutParams ?: return
+
+        applySizingAndPadding(view, character, animator, rescheduleJump = true)
+        view.post {
+            if (overlayView === view && layoutParams === params) {
+                clampToScreen(params, view)
+                try {
+                    windowManager.updateViewLayout(view, params)
+                } catch (_: IllegalArgumentException) {
+                    // 무시
+                }
+                if (isBubbleShowing) {
+                    positionBubbleRelativeToCharacter()
+                }
+            }
+        }
+    }
+
+    private fun applySizingAndPadding(
+        rootView: View,
+        character: ImageView,
+        animator: CharacterAnimator,
+        rescheduleJump: Boolean
+    ) {
+        val density = resources.displayMetrics.density
+        val sizeDp = CounterStorage.getCharacterSizeDp(this)
+        val jumpIntervalSec = CounterStorage.getJumpIntervalSec(this)
+        val jumpHeightDp = CounterStorage.getJumpHeightDp(this)
+        val petStrengthPct = CounterStorage.getPetStrengthPct(this)
+
+        animator.updateConfig(
+            jumpIntervalSec = jumpIntervalSec,
+            jumpHeightDp = jumpHeightDp,
+            petStrengthPct = petStrengthPct,
+            rescheduleNow = rescheduleJump
+        )
+
+        val sizePx = (sizeDp * density).toInt()
+        val lp = character.layoutParams
+        lp.width = sizePx
+        lp.height = sizePx
+        character.layoutParams = lp
+
+        // 점프 높이 및 흔들림 각도에 따라 잘리지 않도록 투명 여백 동적 확보
+        val maxAngleRad = Math.toRadians((18.0 * petStrengthPct / 100.0).coerceAtMost(40.0))
+        val swayExtraPx = (sizePx * 0.5f * sin(maxAngleRad) + 8f * density * (petStrengthPct / 100f)).toInt()
+        val sidePad = swayExtraPx.coerceIn((16 * density).toInt(), (56 * density).toInt())
+        val topPad = ((jumpHeightDp + 14) * density).toInt()
+        val bottomPad = (10 * density).toInt()
+
+        rootView.setPadding(sidePad, topPad, sidePad, bottomPad)
+        rootView.requestLayout()
+    }
+
+    private fun expectedOverlayWidthPx(): Int {
+        val density = resources.displayMetrics.density
+        val sizePx = (CounterStorage.getCharacterSizeDp(this) * density).toInt()
+        return sizePx + (40 * density).toInt()
+    }
+
     private fun clampToScreen(params: WindowManager.LayoutParams, view: View) {
         val metrics = resources.displayMetrics
-        val viewW = if (view.width > 0) view.width else (136 * metrics.density).toInt()
-        val viewH = if (view.height > 0) view.height else (140 * metrics.density).toInt()
+        val density = metrics.density
+        val sizePx = (CounterStorage.getCharacterSizeDp(this) * density).toInt()
+        val viewW = if (view.width > 0) view.width else sizePx + view.paddingLeft + view.paddingRight
+        val viewH = if (view.height > 0) view.height else sizePx + view.paddingTop + view.paddingBottom
         val maxX = (metrics.widthPixels - viewW).coerceAtLeast(0)
         val maxY = (metrics.heightPixels - viewH).coerceAtLeast(0)
         params.x = params.x.coerceIn(0, maxX)
         params.y = params.y.coerceIn(0, maxY)
     }
 
+    // ---- 말풍선 스케줄러 (1분에 2회 = 30초 슬롯마다 1회 랜덤 표시) ----
+
+    private fun restartSpeechScheduler(quickFirst: Boolean) {
+        mainHandler.removeCallbacks(showSpeechRunnable)
+        mainHandler.removeCallbacks(hideSpeechRunnable)
+
+        val enabled = CounterStorage.isSpeechEnabled(this)
+        val lines = CounterStorage.getSpeechLines(this)
+        if (!enabled || lines.isEmpty() || overlayView == null) {
+            hideSpeechBubble(scheduleNext = false)
+            return
+        }
+
+        val initialOffset = if (quickFirst) {
+            Random.nextLong(2_500L, 8_500L)
+        } else {
+            Random.nextLong(1_500L, 24_000L)
+        }
+        currentSlotOffsetMs = initialOffset
+        mainHandler.postDelayed(showSpeechRunnable, initialOffset)
+    }
+
+    @SuppressLint("InflateParams")
+    private fun showRandomSpeechBubble() {
+        val lines = CounterStorage.getSpeechLines(this)
+        if (!CounterStorage.isSpeechEnabled(this) || lines.isEmpty() || overlayView == null) {
+            hideSpeechBubble(scheduleNext = false)
+            return
+        }
+
+        val candidates = if (lines.size > 1 && lastSpeechLine != null) {
+            lines.filter { it != lastSpeechLine }
+        } else {
+            lines
+        }
+        val text = candidates.random()
+        lastSpeechLine = text
+
+        if (bubbleView == null) {
+            val view = LayoutInflater.from(this).inflate(R.layout.overlay_speech_bubble, null)
+            val textView = view.findViewById<TextView>(R.id.speechBubbleText)
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+            }
+            bubbleView = view
+            bubbleTextView = textView
+            bubbleParams = params
+            try {
+                windowManager.addView(view, params)
+            } catch (_: Exception) {
+                bubbleView = null
+                bubbleTextView = null
+                bubbleParams = null
+                return
+            }
+        }
+
+        val bView = bubbleView ?: return
+        val bText = bubbleTextView ?: return
+        bText.text = text
+        bView.visibility = View.VISIBLE
+        isBubbleShowing = true
+
+        // 텍스트 길이에 맞게 측정 후 캐릭터 바로 위(또는 공간 부족 시 아래)에 배치
+        positionBubbleRelativeToCharacter()
+
+        bText.animate().cancel()
+        bText.alpha = 0f
+        bText.scaleX = 0.72f
+        bText.scaleY = 0.72f
+        bText.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(240L)
+            .setInterpolator(OvershootInterpolator(2.0f))
+            .start()
+
+        mainHandler.removeCallbacks(hideSpeechRunnable)
+        mainHandler.postDelayed(hideSpeechRunnable, SPEECH_DISPLAY_MS)
+    }
+
+    private fun hideSpeechBubble(scheduleNext: Boolean) {
+        mainHandler.removeCallbacks(hideSpeechRunnable)
+        val bText = bubbleTextView
+        val bView = bubbleView
+
+        if (bText != null && bView != null && isBubbleShowing) {
+            isBubbleShowing = false
+            bText.animate().cancel()
+            bText.animate()
+                .alpha(0f)
+                .scaleX(0.85f)
+                .scaleY(0.85f)
+                .setDuration(200L)
+                .setInterpolator(DecelerateInterpolator())
+                .withEndAction {
+                    if (!isBubbleShowing) {
+                        bView.visibility = View.GONE
+                    }
+                }
+                .start()
+        } else {
+            isBubbleShowing = false
+            bView?.visibility = View.GONE
+        }
+
+        if (scheduleNext && CounterStorage.isSpeechEnabled(this) && CounterStorage.getSpeechLines(this).isNotEmpty()) {
+            // 현재 30초 슬롯의 남은 시간 + 다음 30초 슬롯의 랜덤 시점
+            val remainingInSlot = (SPEECH_SLOT_MS - currentSlotOffsetMs - SPEECH_DISPLAY_MS).coerceAtLeast(1_000L)
+            val nextOffset = Random.nextLong(1_500L, 24_000L)
+            currentSlotOffsetMs = nextOffset
+            mainHandler.removeCallbacks(showSpeechRunnable)
+            mainHandler.postDelayed(showSpeechRunnable, remainingInSlot + nextOffset)
+        }
+    }
+
+    private fun positionBubbleRelativeToCharacter() {
+        val oView = overlayView ?: return
+        val oParams = layoutParams ?: return
+        val bView = bubbleView ?: return
+        val bParams = bubbleParams ?: return
+
+        val metrics = resources.displayMetrics
+        val density = metrics.density
+
+        val maxWSpec = View.MeasureSpec.makeMeasureSpec(metrics.widthPixels - (24 * density).toInt(), View.MeasureSpec.AT_MOST)
+        val hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        bView.measure(maxWSpec, hSpec)
+        val bubbleW = bView.measuredWidth
+        val bubbleH = bView.measuredHeight
+
+        val charTop = oParams.y + oView.paddingTop
+        val charCenterX = oParams.x + oView.paddingLeft + ((characterView?.width ?: 0) / 2)
+        val charBottom = charTop + (characterView?.height ?: 0)
+
+        val desiredX = (charCenterX - bubbleW / 2)
+            .coerceIn((8 * density).toInt(), (metrics.widthPixels - bubbleW - (8 * density).toInt()).coerceAtLeast(0))
+
+        val gapPx = (6 * density).toInt()
+        val aboveY = charTop - bubbleH - gapPx
+        val desiredY = if (aboveY >= (24 * density).toInt()) {
+            aboveY
+        } else {
+            // 화면 맨 위 근처에서는 캐릭터 아래로 자동 표시
+            (charBottom + gapPx).coerceAtMost((metrics.heightPixels - bubbleH - (16 * density).toInt()).coerceAtLeast(0))
+        }
+
+        bParams.x = desiredX
+        bParams.y = desiredY
+        try {
+            windowManager.updateViewLayout(bView, bParams)
+        } catch (_: IllegalArgumentException) {
+            // 무시
+        }
+    }
+
     private fun removeOverlayView() {
+        mainHandler.removeCallbacks(showSpeechRunnable)
+        mainHandler.removeCallbacks(hideSpeechRunnable)
+        isBubbleShowing = false
+
         characterAnimator?.stopAll()
         characterAnimator = null
-        val view = overlayView ?: return
-        try {
-            windowManager.removeView(view)
-        } catch (_: IllegalArgumentException) {
-            // 이미 제거됨
+
+        bubbleView?.let { bv ->
+            try {
+                windowManager.removeView(bv)
+            } catch (_: IllegalArgumentException) {
+                // 이미 제거됨
+            }
+        }
+        bubbleView = null
+        bubbleTextView = null
+        bubbleParams = null
+
+        overlayView?.let { ov ->
+            try {
+                windowManager.removeView(ov)
+            } catch (_: IllegalArgumentException) {
+                // 이미 제거됨
+            }
         }
         overlayView = null
         layoutParams = null

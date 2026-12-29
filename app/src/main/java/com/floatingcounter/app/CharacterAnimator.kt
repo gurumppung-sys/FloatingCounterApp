@@ -14,7 +14,7 @@ import android.view.animation.OvershootInterpolator
 import kotlin.math.abs
 
 /**
- * 캐릭터의 눌림, 대기 중 점프, 쓰다듬기 좌우 흔들림 애니메이션을 담당합니다.
+ * 캐릭터의 눌림, 대기 중 점프(주기·높이 조절), 쓰다듬기 좌우 흔들림(강도 조절) 애니메이션을 담당합니다.
  */
 class CharacterAnimator(private val target: View) {
 
@@ -23,22 +23,49 @@ class CharacterAnimator(private val target: View) {
     private var isInteracting = false
     private var activeSet: AnimatorSet? = null
 
+    private var jumpIntervalMs: Long = CounterStorage.DEFAULT_JUMP_INTERVAL_SEC * 1000L
+    private var jumpHeightDp: Float = CounterStorage.DEFAULT_JUMP_HEIGHT_DP.toFloat()
+    private var petStrengthScale: Float = CounterStorage.DEFAULT_PET_STRENGTH_PCT / 100f
+
     private val density: Float
         get() = target.resources.displayMetrics.density
 
     private val idleJumpRunnable = object : Runnable {
         override fun run() {
             if (!isLoopActive || isInteracting) return
-            if (target.isAttachedToWindow) {
+            if (target.isAttachedToWindow && jumpHeightDp > 0f) {
                 playJumpAnimation()
             }
-            scheduleNextJump(3600L)
+            scheduleNextJump(jumpIntervalMs)
         }
     }
 
-    fun startIdleJumpLoop(initialDelayMs: Long = 2200L) {
+    fun updateConfig(
+        jumpIntervalSec: Int,
+        jumpHeightDp: Int,
+        petStrengthPct: Int,
+        rescheduleNow: Boolean = false
+    ) {
+        jumpIntervalMs = jumpIntervalSec.coerceIn(1, 20) * 1000L
+        this.jumpHeightDp = jumpHeightDp.coerceIn(0, 70).toFloat()
+        petStrengthScale = petStrengthPct.coerceIn(20, 200) / 100f
+
+        if (rescheduleNow && isLoopActive && !isInteracting) {
+            scheduleNextJump(jumpIntervalMs)
+        }
+    }
+
+    fun previewJumpOnce() {
+        if (isInteracting || jumpHeightDp <= 0f) return
+        playJumpAnimation()
+        if (isLoopActive) {
+            scheduleNextJump(jumpIntervalMs)
+        }
+    }
+
+    fun startIdleJumpLoop(initialDelayMs: Long = jumpIntervalMs) {
         isLoopActive = true
-        scheduleNextJump(initialDelayMs)
+        scheduleNextJump(initialDelayMs.coerceAtMost(jumpIntervalMs))
     }
 
     fun stopAll() {
@@ -57,10 +84,10 @@ class CharacterAnimator(private val target: View) {
         target.rotation = 0f
     }
 
-    fun onInteractionEnd(resumeDelayMs: Long = 2600L) {
+    fun onInteractionEnd(resumeDelayMs: Long = jumpIntervalMs) {
         isInteracting = false
         if (isLoopActive) {
-            scheduleNextJump(resumeDelayMs)
+            scheduleNextJump(resumeDelayMs.coerceAtMost(jumpIntervalMs))
         }
     }
 
@@ -105,26 +132,26 @@ class CharacterAnimator(private val target: View) {
     }
 
     /**
-     * 쓰다듬는 손가락의 좌우 움직임에 맞춰 캐릭터가 발밑을 축으로 귀엽게 기울어집니다.
+     * 쓰다듬는 손가락의 좌우 움직임에 맞춰 캐릭터가 설정된 강도로 발밑을 축으로 기울어집니다.
      */
     fun applyPetTilt(horizontalDeltaPx: Float) {
         cancelAnimations()
         ensureBottomPivot()
         val maxDelta = 42f * density
         val normalized = (horizontalDeltaPx / maxDelta).coerceIn(-1f, 1f)
-        val rotation = normalized * 17f
-        val shiftX = normalized * 5f * density
-        val squash = 1f - abs(normalized) * 0.06f
+        val rotation = normalized * (17f * petStrengthScale)
+        val shiftX = normalized * (5f * petStrengthScale) * density
+        val squash = (1f - abs(normalized) * (0.06f * petStrengthScale)).coerceAtLeast(0.82f)
 
         target.rotation = rotation
         target.translationX = shiftX
         target.translationY = 0f
-        target.scaleX = 1f + (1f - squash) * 0.8f
+        target.scaleX = (1f + (1f - squash) * 0.8f).coerceAtMost(1.18f)
         target.scaleY = squash
     }
 
     /**
-     * 쓰다듬기를 마친 뒤 여운처럼 좌우로 살랑살랑 흔들리다 멈춥니다.
+     * 쓰다듬기를 마친 뒤 설정된 강도에 맞춰 살랑살랑 흔들리다 멈춥니다.
      */
     fun animatePetFinishWiggle() {
         cancelAnimations()
@@ -132,18 +159,19 @@ class CharacterAnimator(private val target: View) {
 
         val startRot = target.rotation
         val dir = if (startRot >= 0f) 1f else -1f
+        val s = petStrengthScale
 
         val rotAnim = ObjectAnimator.ofFloat(
             target,
             View.ROTATION,
             startRot,
-            -dir * 13f,
-            dir * 9.5f,
-            -dir * 6f,
-            dir * 3f,
+            -dir * 13f * s,
+            dir * 9.5f * s,
+            -dir * 6f * s,
+            dir * 3f * s,
             0f
         ).apply {
-            duration = 620L
+            duration = (580L + (120L * s).toLong()).coerceAtMost(900L)
             interpolator = DecelerateInterpolator()
         }
 
@@ -151,8 +179,8 @@ class CharacterAnimator(private val target: View) {
             target,
             View.TRANSLATION_X,
             target.translationX,
-            -dir * 4f * density,
-            dir * 2.5f * density,
+            -dir * 4f * s * density,
+            dir * 2.5f * s * density,
             0f
         ).apply {
             duration = 560L
@@ -180,52 +208,49 @@ class CharacterAnimator(private val target: View) {
     }
 
     private fun playJumpAnimation() {
-        if (isInteracting) return
+        if (isInteracting || jumpHeightDp <= 0f) return
         cancelAnimations()
         ensureBottomPivot()
 
-        val jumpHeight = -20f * density
+        val jumpHeight = -jumpHeightDp * density
+        val durationScale = (0.85f + jumpHeightDp / 90f).coerceIn(0.85f, 1.5f)
 
-        // 1) 살짝 웅크리기
         val crouch = ObjectAnimator.ofPropertyValuesHolder(
             target,
             PropertyValuesHolder.ofFloat(View.SCALE_X, 1.0f, 1.08f),
             PropertyValuesHolder.ofFloat(View.SCALE_Y, 1.0f, 0.88f),
             PropertyValuesHolder.ofFloat(View.TRANSLATION_Y, 0f, 2f * density)
         ).apply {
-            duration = 120L
+            duration = 115L
             interpolator = DecelerateInterpolator()
         }
 
-        // 2) 통 튀어 오르기
         val rise = ObjectAnimator.ofPropertyValuesHolder(
             target,
             PropertyValuesHolder.ofFloat(View.SCALE_X, 1.08f, 0.94f),
             PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.88f, 1.09f),
             PropertyValuesHolder.ofFloat(View.TRANSLATION_Y, 2f * density, jumpHeight)
         ).apply {
-            duration = 210L
+            duration = (195L * durationScale).toLong()
             interpolator = DecelerateInterpolator()
         }
 
-        // 3) 사뿐히 착지
         val fall = ObjectAnimator.ofPropertyValuesHolder(
             target,
             PropertyValuesHolder.ofFloat(View.SCALE_X, 0.94f, 1.07f),
             PropertyValuesHolder.ofFloat(View.SCALE_Y, 1.09f, 0.90f),
             PropertyValuesHolder.ofFloat(View.TRANSLATION_Y, jumpHeight, 0f)
         ).apply {
-            duration = 200L
+            duration = (185L * durationScale).toLong()
             interpolator = AccelerateInterpolator()
         }
 
-        // 4) 원상 복귀 (쫀득한 바운스)
         val settle = ObjectAnimator.ofPropertyValuesHolder(
             target,
             PropertyValuesHolder.ofFloat(View.SCALE_X, 1.07f, 1.0f),
             PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.90f, 1.0f)
         ).apply {
-            duration = 220L
+            duration = 210L
             interpolator = OvershootInterpolator(2.4f)
         }
 
@@ -242,7 +267,8 @@ class CharacterAnimator(private val target: View) {
 
     private fun scheduleNextJump(delayMs: Long) {
         handler.removeCallbacks(idleJumpRunnable)
-        handler.postDelayed(idleJumpRunnable, delayMs)
+        if (jumpHeightDp <= 0f) return
+        handler.postDelayed(idleJumpRunnable, delayMs.coerceAtLeast(1000L))
     }
 
     private fun ensureBottomPivot() {
