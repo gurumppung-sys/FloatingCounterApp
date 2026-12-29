@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">둥둥 카운터</string>
+    <string name="subtitle">다른 앱 위에서 둥둥 떠다니는 캐릭터 카운터</string>
+
+    <string name="saved_count_label">저장된 숫자</string>
+    <string name="tap_preview_hint">캐릭터를 살짝 눌러봐도 올라가요!</string>
+
+    <string name="status_running">실행 중 · 화면 위에 떠 있어요</string>
+    <string name="status_stopped">대기 중 · 꺼져 있어요</string>
+    <string name="status_no_permission">권한 필요 · 다른 앱 위에 표시 허용</string>
+
+    <string name="btn_grant_permission">다른 앱 위에 표시 권한 허용하기</string>
+    <string name="btn_start_overlay">캐릭터 띄우기</string>
+    <string name="btn_stop_overlay">캐릭터 끄기</string>
+    <string name="btn_reset_count">숫자 초기화</string>
+
+    <string name="reset_dialog_title">숫자를 초기화할까요?</string>
+    <string name="reset_dialog_message">지금까지 저장된 숫자 %1$d이(가) 0으로 바뀝니다.</string>
+    <string name="reset_dialog_confirm">초기화</string>
+    <string name="reset_dialog_cancel">취소</string>
+    <string name="reset_done_toast">숫자를 0으로 초기화했어요</string>
+
+    <string name="permission_needed_toast">설정에서 \'둥둥 카운터\'의 다른 앱 위에 표시를 허용해 주세요</string>
+
+    <string name="guide_title">사용 방법</string>
+    <string name="guide_body">• 톡 터치하면 쫀득하게 눌리며 숫자가 1 올라갑니다.\n• 꾹 누른 채 드래그하면 원하는 위치로 옮길 수 있습니다.\n• 숫자와 위치는 자동으로 저장되어 앱을 꺼도 유지됩니다.\n• 캐릭터 우측 상단 X 버튼 또는 알림창의 \'끄기\'로 언제든 닫을 수 있어요.</string>
+
+    <string name="notification_channel_name">둥둥 카운터 실행 알림</string>
+    <string name="notification_channel_desc">다른 앱 위에 캐릭터를 띄워 두는 동안 표시되는 알림입니다.</string>
+    <string name="notification_title">둥둥 카운터 실행 중</string>
+    <string name="notification_text">현재 숫자: %1$d (캐릭터를 터치해 올려보세요)</string>
+    <string name="notification_stop">끄기</string>
+
+    <string name="cd_character">둥둥 떠 있는 캐릭터 이미지. 터치하면 숫자가 올라가고 드래그하면 이동합니다.</string>
+    <string name="cd_close_button">캐릭터 끄기 버튼</string>
+</resources>

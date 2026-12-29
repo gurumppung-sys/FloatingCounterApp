@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_cream">#FFF9F2</color>
+    <color name="card_white">#FFFFFF</color>
+    <color name="card_stroke">#F0E2D2</color>
+    <color name="ic_launcher_background">#FFF1E0</color>
+
+    <color name="primary_coral">#F27D72</color>
+    <color name="primary_coral_dark">#D96358</color>
+    <color name="accent_butter">#FFD66B</color>
+    <color name="accent_mint">#4DB89C</color>
+    <color name="accent_mint_soft">#E5F6F1</color>
+    <color name="status_off_bg">#F5ECE4</color>
+    <color name="status_off_text">#7E6E63</color>
+
+    <color name="text_primary">#3A2F2B</color>
+    <color name="text_secondary">#7D6E66</color>
+    <color name="close_btn_bg">#E85D55</color>
+    <color name="badge_border">#E8C9A8</color>
+    <color name="white">#FFFFFF</color>
+</resources>
